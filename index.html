@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Backrooms Labyrinth (three.js)</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+    canvas { display: block; }
+
+    /* HUD */
+    #hud {
+      position: fixed; inset: 0;
+      pointer-events: none;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
+      color: rgba(255,255,255,0.85);
+    }
+    #hint {
+      position: absolute; left: 50%; top: 50%;
+      transform: translate(-50%,-50%);
+      text-align: center;
+      background: rgba(0,0,0,0.45);
+      padding: 14px 18px;
+      border-radius: 10px;
+      border: 1px solid rgba(255,255,255,0.15);
+      backdrop-filter: blur(6px);
+      max-width: 520px;
+      line-height: 1.35;
+    }
+    #hint b { color: rgba(255,255,255,0.95); }
+    #crosshair {
+      position: absolute; left: 50%; top: 50%;
+      width: 10px; height: 10px;
+      transform: translate(-50%,-50%);
+      opacity: 0.55;
+    }
+    #crosshair:before, #crosshair:after {
+      content: ""; position: absolute; left: 50%; top: 50%;
+      width: 10px; height: 2px; background: rgba(255,255,255,0.9);
+      transform: translate(-50%,-50%);
+    }
+    #crosshair:after { width: 2px; height: 10px; }
+
+    /* Vignette + “subliminal” vibe (CSS overlay) */
+    #vignette {
+      position: absolute; inset: 0;
+      background:
+        radial-gradient(ellipse at center,
+          rgba(0,0,0,0.0) 40%,
+          rgba(0,0,0,0.25) 65%,
+          rgba(0,0,0,0.65) 100%);
+      mix-blend-mode: multiply;
+      opacity: 0.9;
+    }
+
+    #msg {
+      position: absolute; left: 50%; bottom: 18px;
+      transform: translateX(-50%);
+      padding: 8px 12px;
+      background: rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px;
+      opacity: 0;
+      transition: opacity 250ms ease;
+      white-space: pre;
+    }
+
+    /* Tiny “subliminal” flash text */
+    #flash {
+      position: absolute; left: 50%; top: 20%;
+      transform: translateX(-50%);
+      font-size: 12px;
+      letter-spacing: 0.22em;
+      opacity: 0;
+      color: rgba(255,255,255,0.6);
+      text-transform: uppercase;
+      transition: opacity 80ms linear;
+      text-shadow: 0 0 10px rgba(255,255,255,0.15);
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div id="hint">
+      <div style="font-size:16px; margin-bottom:6px;"><b>BACKROOMS LABYRINTH</b></div>
+      <div style="opacity:0.9;">
+        Click to lock mouse • <b>WASD</b> move • <b>Shift</b> sprint • <b>Esc</b> unlock
+      </div>
+      <div style="opacity:0.7; margin-top:8px; font-size:13px;">
+        Find the brighter “exit glow” somewhere deep in the corridors.
+      </div>
+    </div>
+    <div id="crosshair"></div>
+    <div id="vignette"></div>
+    <div id="msg"></div>
+    <div id="flash"></div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.module.js";
+    import { PointerLockControls } from "https://cdn.jsdelivr.net/npm/three@0.161.0/examples/jsm/controls/PointerLockControls.js";
+
+    // ---------- Parameters you’ll likely tweak ----------
+    const MAZE_W = 33;              // odd numbers work best
+    const MAZE_H = 33;
+    const CELL   = 4;               // world units per grid cell
+    const WALL_H = 3.2;
+    const PLAYER_RADIUS = 0.45;
+    const WALK_SPEED = 6.0;
+    const SPRINT_SPEED = 9.5;
+    const FOG_NEAR = 2.0;
+    const FOG_FAR  = 26.0;
+
+    // Palette: pale + sickly
+    const COLORS = {
+      floor: 0xD9D6C8,
+      wall:  0xE6E0D0,
+      trim:  0xBFB7A1,
+      fog:   0x0E0F10,
+      light: 0xFFF7DD,
+      exit:  0xB9FFF2
+    };
+
+    // ---------- Scene / Camera / Renderer ----------
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(COLORS.fog, FOG_NEAR, FOG_FAR);
+
+    const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 200);
+    camera.position.set(CELL, 1.7, CELL);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    // Subtle film-like grain (cheap): tiny noise texture on a full-screen quad would be nicer,
+    // but we’ll keep it simple: tiny random exposure wiggle.
+    let exposureWiggle = 1.0;
+
+    // ---------- Controls ----------
+    const controls = new PointerLockControls(camera, document.body);
+    scene.add(controls.getObject());
+
+    const hint = document.getElementById("hint");
+    document.addEventListener("click", () => controls.lock());
+    controls.addEventListener("lock", () => hint.style.display = "none");
+    controls.addEventListener("unlock", () => hint.style.display = "block");
+
+    // ---------- Input ----------
+    const keys = new Set();
+    addEventListener("keydown", (e) => keys.add(e.code));
+    addEventListener("keyup", (e) => keys.delete(e.code));
+
+    // ---------- Maze generation (recursive backtracker, grid of walls=1 / corridor=0) ----------
+    function makeMaze(w, h) {
+      // Ensure odd dimensions
+      if (w % 2 === 0) w += 1;
+      if (h % 2 === 0) h += 1;
+
+      const grid = Array.from({ length: h }, () => Array(w).fill(1)); // start all walls
+      const dirs = [
+        [ 2, 0], [-2, 0],
+        [ 0, 2], [ 0,-2]
+      ];
+
+      function inBounds(x, y) {
+        return x > 0 && y > 0 && x < w-1 && y < h-1;
+      }
+
+      // start
+      let sx = 1, sy = 1;
+      grid[sy][sx] = 0;
+
+      const stack = [[sx, sy]];
+      while (stack.length) {
+        const [x, y] = stack[stack.length - 1];
+
+        // shuffle directions
+        for (let i = dirs.length - 1; i > 0; i--) {
+          const j = (Math.random() * (i + 1)) | 0;
+          [dirs[i], dirs[j]] = [dirs[j], dirs[i]];
+        }
+
+        let carved = false;
+        for (const [dx, dy] of dirs) {
+          const nx = x + dx, ny = y + dy;
+          if (!inBounds(nx, ny)) continue;
+          if (grid[ny][nx] === 1) {
+            // carve the wall between
+            grid[y + (dy/2)][x + (dx/2)] = 0;
+            grid[ny][nx] = 0;
+            stack.push([nx, ny]);
+            carved = true;
+            break;
+          }
+        }
+        if (!carved) stack.pop();
+      }
+
+      // add some extra loops to make it more labyrinth-y
+      const punches = Math.floor((w*h) * 0.03);
+      for (let i = 0; i < punches; i++) {
+        const x = 1 + ((Math.random() * (w - 2)) | 0);
+        const y = 1 + ((Math.random() * (h - 2)) | 0);
+        if (grid[y][x] === 1 && (x+y) % 2 === 1) grid[y][x] = 0;
+      }
+
+      return grid;
+    }
+
+    const maze =
